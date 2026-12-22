@@ -1950,6 +1950,7 @@ let masterDb = {
   recentProcessedMsgIds: [],
   lastProcessedMsgTimestamp: 0,
   messageLogs: [],
+  joinedGroups: [],
   updatedAt: new Date().toISOString()
 };
 
@@ -3119,6 +3120,18 @@ function applyMasterDbObject(raw, shouldSaveLocal = true) {
       };
     }
     masterDb.stockControl = cleanedStock;
+  }
+  if (Array.isArray(raw.joinedGroups) && raw.joinedGroups.length > 0) {
+    masterDb.joinedGroups = raw.joinedGroups
+      .filter((g) => g && g.id)
+      .map((g) => ({
+        id: String(g.id),
+        subject: String(g.subject || 'Unnamed Group'),
+        size: Number(g.size) || 0
+      }));
+    if (typeof joinedGroups !== 'undefined' && Array.isArray(joinedGroups) && joinedGroups.length === 0) {
+      joinedGroups = [...masterDb.joinedGroups];
+    }
   }
   ensureStockControlStructure();
   masterDb.updatedAt = raw.updatedAt || new Date().toISOString();
@@ -6561,10 +6574,45 @@ function harvestLidMappingsFromGroups(groupsList) {
   }
 }
 
-async function refreshJoinedGroups() {
-  if (!sock || waStatus !== 'CONNECTED') return [];
+let lastGroupFetchAt = 0;
+let groupRateLimitedUntil = 0;
+const GROUP_FETCH_COOLDOWN_MS = 5 * 60 * 1000;
+
+function ensureTargetGroupInJoinedList() {
+  if ((!joinedGroups || joinedGroups.length === 0) && Array.isArray(masterDb.joinedGroups) && masterDb.joinedGroups.length > 0) {
+    joinedGroups = [...masterDb.joinedGroups];
+  }
+  if (botConfig.targetGroupId && botConfig.targetGroupId !== 'ALL') {
+    const exists = joinedGroups.some((g) => g.id === botConfig.targetGroupId);
+    if (!exists) {
+      joinedGroups.push({
+        id: botConfig.targetGroupId,
+        subject: botConfig.targetGroupName || botConfig.targetGroupId,
+        size: 0
+      });
+    }
+  }
+}
+
+async function refreshJoinedGroups(force = false) {
+  ensureTargetGroupInJoinedList();
+  if (!sock || waStatus !== 'CONNECTED') return joinedGroups;
+
+  const now = Date.now();
+  if (now < groupRateLimitedUntil) {
+    const waitSec = Math.ceil((groupRateLimitedUntil - now) / 1000);
+    if (force) {
+      addLog(`⏳ WhatsApp group rate-limit cooldown (${waitSec}s বাকি)। সেভ থাকা ${joinedGroups.length}টি গ্রুপ দেখানো হচ্ছে।`);
+    }
+    return joinedGroups;
+  }
+  if (!force && joinedGroups.length > 0 && now - lastGroupFetchAt < GROUP_FETCH_COOLDOWN_MS) {
+    return joinedGroups;
+  }
+
   try {
     const groupsObj = await sock.groupFetchAllParticipating();
+    lastGroupFetchAt = Date.now();
     const rawGroups = Object.values(groupsObj);
     harvestLidMappingsFromGroups(rawGroups);
 
@@ -6576,6 +6624,8 @@ async function refreshJoinedGroups() {
       }))
       .sort((a, b) => a.subject.localeCompare(b.subject));
 
+    masterDb.joinedGroups = [...joinedGroups];
+    saveLocalMasterDb();
     syncTargetGroupFromMasterDbToBotConfig();
 
     if (botConfig.targetGroupId && botConfig.targetGroupId !== 'ALL') {
@@ -6602,7 +6652,14 @@ async function refreshJoinedGroups() {
     }
     return joinedGroups;
   } catch (err) {
-    addLog(`⚠️ Could not fetch group list: ${err.message}`);
+    const msg = String(err?.message || err || '');
+    if (msg.toLowerCase().includes('rate-overlimit')) {
+      groupRateLimitedUntil = Date.now() + 3 * 60 * 1000;
+      addLog(`⚠️ WhatsApp group list rate-limit (৩ মিনিট কুলডাউন)। সেভ থাকা গ্রুপগুলো (${joinedGroups.length}টি) দেখানো হচ্ছে।`);
+    } else {
+      addLog(`⚠️ Could not fetch group list: ${msg}`);
+    }
+    ensureTargetGroupInJoinedList();
     return joinedGroups;
   }
 }
@@ -6632,6 +6689,8 @@ async function autoBindAuthorizedImagePhones() {
 let isStartingWhatsApp = false;
 let waReconnectTimer = null;
 let waReconnectAttempts = 0;
+let waConflictCount = 0;
+let waLastOpenAt = 0;
 
 function scheduleWhatsAppReconnect(delayMs, reasonLabel = '') {
   if (waReconnectTimer) {
@@ -6713,6 +6772,24 @@ async function startWhatsApp() {
       scheduleCloudStateBackup(8000);
     });
 
+    currentSock.ev.on('groups.upsert', (newGroups) => {
+      if (sock !== currentSock || !Array.isArray(newGroups)) return;
+      let changed = false;
+      for (const g of newGroups) {
+        if (!g || !g.id || !g.id.endsWith('@g.us')) continue;
+        const idx = joinedGroups.findIndex((x) => x.id === g.id);
+        const entry = { id: g.id, subject: g.subject || 'Unnamed Group', size: (g.participants || []).length };
+        if (idx >= 0) joinedGroups[idx] = entry;
+        else joinedGroups.push(entry);
+        changed = true;
+      }
+      if (changed) {
+        joinedGroups.sort((a, b) => a.subject.localeCompare(b.subject));
+        masterDb.joinedGroups = [...joinedGroups];
+        saveLocalMasterDb();
+      }
+    });
+
     currentSock.ev.on('contacts.upsert', (contacts) => {
       if (sock !== currentSock) return;
       for (const c of contacts || []) {
@@ -6738,6 +6815,7 @@ async function startWhatsApp() {
       if (connection === 'open') {
         isReconnectingWhatsApp = false;
         waReconnectAttempts = 0;
+        waLastOpenAt = Date.now();
         if (waReconnectTimer) {
           clearTimeout(waReconnectTimer);
           waReconnectTimer = null;
@@ -6755,21 +6833,29 @@ async function startWhatsApp() {
           if (botPh.startsWith('8801')) lidToPhoneMap.set(botLid, botPh);
         }
 
+        ensureTargetGroupInJoinedList();
         syncTargetGroupFromMasterDbToBotConfig();
         addLog(
           `🟢 WhatsApp Connected as ${connectedUser.name} (${connectedUser.id}) | Target Group: "${botConfig.targetGroupName}"`
         );
 
-        // Run post-open sync tasks asynchronously so they never block the socket heartbeat
+        // Reset conflict counter only after staying stably connected for 25s
+        setTimeout(() => {
+          if (sock === currentSock && waStatus === 'CONNECTED') {
+            waConflictCount = 0;
+          }
+        }, 25000);
+
+        // Wait 8s before fetching groups so rapid reconnects NEVER trigger rate-overlimit
         setTimeout(async () => {
-          if (sock !== currentSock) return;
+          if (sock !== currentSock || waStatus !== 'CONNECTED') return;
           try { await syncExistingSheetMessageIds(); } catch (e) {}
           try { await autoBindAuthorizedImagePhones(); } catch (e) {}
-          try { await refreshJoinedGroups(); } catch (e) {}
+          try { await refreshJoinedGroups(false); } catch (e) {}
           syncTargetGroupFromMasterDbToBotConfig();
           scheduleNeonSave('whatsapp_auth', null, 3000);
           scheduleCloudStateBackup(5000);
-        }, 1500);
+        }, 8000);
       }
 
       if (connection === 'close') {
@@ -6793,9 +6879,12 @@ async function startWhatsApp() {
           } catch (e) {}
           scheduleWhatsAppReconnect(4000, isLoggedOut ? 'Logged Out — Fresh QR' : 'Bad Session — Fresh QR');
         } else if (isConflict) {
-          // 440 Conflict: another container/session connected — wait 15s to avoid ping-pong disconnect loop
-          waReconnectAttempts = Math.min(waReconnectAttempts + 1, 6);
-          scheduleWhatsAppReconnect(15000, '440 Session Conflict Cooldown');
+          waConflictCount += 1;
+          const conflictDelay = waConflictCount === 1 ? 20000 : waConflictCount === 2 ? 45000 : 90000;
+          if (waConflictCount >= 2) {
+            addLog('⚠️ সতর্কতা (440 Conflict): অন্য আরেকটি সার্ভারে (যেমন পুরোনো Render/হোস্টিং) একই WhatsApp সেশন চালু আছে! পুরোনো সার্ভারটি বন্ধ করুন অথবা "Change Account" ক্লিক করে নতুন QR স্ক্যান করুন।');
+          }
+          scheduleWhatsAppReconnect(conflictDelay, `440 Conflict Cooldown #${waConflictCount}`);
         } else {
           // Exponential backoff: 3s, 6s, 12s, 20s, 30s
           waReconnectAttempts = Math.min(waReconnectAttempts + 1, 5);
@@ -7487,7 +7576,7 @@ app.use(express.json({ limit: '10mb' }));
 app.get('/health', (req, res) => {
   res.status(200).json({
     ok: true,
-    version: '7.1-stock-control-neon-stable-wa',
+    version: '7.2-conflict-safe-cached-groups',
     waStatus,
     googleAuthReady,
     neonDbReady,
@@ -8144,7 +8233,7 @@ app.post('/api/logs/clear', (req, res) => {
 });
 
 app.post('/api/groups/refresh', async (req, res) => {
-  const groups = await refreshJoinedGroups();
+  const groups = await refreshJoinedGroups(true);
   res.json({ ok: true, groups });
 });
 
@@ -8253,6 +8342,10 @@ app.post('/api/whatsapp/logout', async (req, res) => {
   try {
     fs.rmSync(AUTH_DIR, { recursive: true, force: true });
   } catch (e) {}
+  waConflictCount = 0;
+  if (neonPool && neonDbReady) {
+    try { await neonPool.query("DELETE FROM crp_bot_storage WHERE key = 'whatsapp_auth'"); } catch (e) {}
+  }
   waStatus = 'DISCONNECTED';
   currentQrDataUrl = null;
   connectedUser = null;
@@ -8285,7 +8378,7 @@ async function bootstrap() {
   loadLocalMasterDb();
   syncTargetGroupFromMasterDbToBotConfig();
   app.listen(PORT, '0.0.0.0', () => {
-    addLog(`🚀 Renata CRP Order Tracker v7.1 (Stock Control + Full Neon DB + Stable WA) running on port ${PORT}`);
+    addLog(`🚀 Renata CRP Order Tracker v7.2 (Stock Control + Full Neon DB + Conflict-Safe WA) running on port ${PORT}`);
   });
 
   // 1. Connect to Neon PostgreSQL & load persistent state first
