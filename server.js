@@ -2300,17 +2300,35 @@ function restoreStockForCancelledOrders(removedOrders) {
 
 function isAuthorizedStockController(msg, senderPhone) {
   const allowedPhones = getStockControllerPhones();
-  const norm = normalizeBdPhone(senderPhone);
-  if (norm && allowedPhones.includes(norm)) return true;
+  const candidates = [];
 
-  const senderJid = msg?.key?.participant || msg?.participant || msg?.key?.remoteJid || '';
-  const rawId = String(senderJid).split('@')[0].split(':')[0];
-  if (rawId && typeof lidToPhoneMap !== 'undefined' && lidToPhoneMap.has(rawId)) {
-    const mapped = normalizeBdPhone(lidToPhoneMap.get(rawId));
-    if (mapped && allowedPhones.includes(mapped)) return true;
+  if (senderPhone) candidates.push(normalizeBdPhone(senderPhone));
+
+  const jidCandidates = [
+    msg?.key?.participant,
+    msg?.key?.participantAlt,
+    msg?.participant,
+    msg?.key?.remoteJid
+  ].filter(Boolean);
+
+  for (const jid of jidCandidates) {
+    const rawId = String(jid).split('@')[0].split(':')[0];
+    if (!rawId) continue;
+    const normDirect = normalizeBdPhone(rawId);
+    if (normDirect && normDirect.startsWith('8801')) {
+      candidates.push(normDirect);
+    }
+    if (typeof lidToPhoneMap !== 'undefined' && lidToPhoneMap.has(rawId)) {
+      const mapped = normalizeBdPhone(lidToPhoneMap.get(rawId));
+      if (mapped) candidates.push(mapped);
+    }
+    if (rawId === '259794032148540') candidates.push('8801732273944');
+    if (rawId === '51243288424651') candidates.push('8801793362829');
   }
-  if (rawId === '259794032148540' && allowedPhones.includes('8801732273944')) return true;
-  if (rawId === '51243288424651' && allowedPhones.includes('8801793362829')) return true;
+
+  for (const ph of candidates) {
+    if (ph && allowedPhones.includes(ph)) return true;
+  }
   return false;
 }
 
@@ -2319,17 +2337,21 @@ function fuzzyFindProductForStockCommand(rawProductQuery) {
     .replace(/[\-:=,;•*]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  if (!cleaned || cleaned.length < 2) return null;
+  if (!cleaned || cleaned.length < 3) return null;
+
+  // Reject pure numbers or very short noise
+  if (/^\d+$/.test(cleaned)) return null;
 
   // 1. Try standard CRP matcher first
   const direct = matchCRPProduct(cleaned);
   if (direct && direct.product) return direct.product;
 
-  // 2. Fuzzy Levenshtein fallback for stock command typos (e.g. "doxlicap", "doxicao")
+  // 2. Tightened Fuzzy Levenshtein fallback for stock command typos (e.g. "doxlicap", "doxicao")
   const normQuery = cleaned.toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
   const qTokens = normQuery.split(' ').filter((t) => t.length >= 2);
   if (qTokens.length === 0) return null;
   const qFirst = qTokens[0];
+  if (qFirst.length < 4 || /^\d+$/.test(qFirst)) return null;
   const qNums = normQuery.match(/\d+/g) || [];
 
   const lev = (a, b) => {
@@ -2363,20 +2385,17 @@ function fuzzyFindProductForStockCommand(rawProductQuery) {
     for (const cand of candidates) {
       const cClean = cand.replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
       const cFirst = cClean.split(' ')[0] || '';
-      if (!cFirst || cFirst.length < 3) continue;
+      if (!cFirst || cFirst.length < 4) continue;
+      // Must share starting character to prevent random cross-matches
+      if (qFirst[0] !== cFirst[0]) continue;
 
-      const dFull = lev(normQuery, cClean);
       const dFirst = lev(qFirst, cFirst);
-      const maxAllow = cFirst.length >= 6 ? 2 : 1;
+      const maxLen = Math.max(qFirst.length, cFirst.length);
+      const maxAllow = maxLen >= 6 ? 2 : 1;
+      const similarity = 1 - dFirst / maxLen;
 
-      if (dFirst <= maxAllow) {
+      if (dFirst <= maxAllow && similarity >= 0.70) {
         const score = dFirst + numBonus;
-        if (score < bestScore) {
-          bestScore = score;
-          bestProd = p;
-        }
-      } else if (dFull <= 2) {
-        const score = dFull + numBonus;
         if (score < bestScore) {
           bestScore = score;
           bestProd = p;
@@ -2386,6 +2405,89 @@ function fuzzyFindProductForStockCommand(rawProductQuery) {
   }
 
   return bestProd;
+}
+
+function extractSafeStockQuantity(lineWithoutActionKeywords) {
+  let text = String(lineWithoutActionKeywords || '').trim();
+  if (!text) return { qty: 0, productText: '' };
+
+  // Strip dates (22/12/2026) and BD phone numbers (017..., 88017...) so they never become stock qty
+  text = text
+    .replace(/\b\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4}\b/g, ' ')
+    .replace(/\b(?:\+?88)?01[3-9]\d{8}\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  // Protect dosage strengths & pack sizes (e.g. 100mg, 35ml, 500mg, 100's, 1x1's, 2.5mg, 1gm)
+  const protectedTokens = [];
+  let masked = text.replace(/\b(\d+(?:\.\d+)?\s*(?:mg|ml|mcg|gm|g|iu|%|'s|s\b|x\d+'?s?))\b/gi, (m) => {
+    const idx = protectedTokens.length;
+    protectedTokens.push(m);
+    return `__DOSE_${idx}__`;
+  });
+
+  const unmask = (s) =>
+    s.replace(/__DOSE_(\d+)__/g, (_, i) => protectedTokens[Number(i)] || '').replace(/\s+/g, ' ').trim();
+
+  const parseValidQty = (rawNumStr) => {
+    const n = parseInt(rawNumStr, 10);
+    if (!Number.isFinite(n) || n <= 0 || n > 50000) return 0;
+    return n;
+  };
+
+  let qty = 0;
+
+  // Priority 1: Explicit qty keyword ("in qny 200", "in qty 200", "qty 200", "qny: 200", "quantity 200", "stock 200", "add 200", "in 200")
+  const explicitMatch = masked.match(
+    /(?:\bin\s+(?:qty|qny|qnt|qnty|quantity)|\b(?:qty|qny|qnt|qnty|quantity|stock|add|in))\s*[:=\-]?\s*(\d{1,5})\s*(?:ta|pes|pcs|pc|p|box|bx|btl|bottle|strip|টা|পিস)?\b/i
+  );
+  if (explicitMatch) {
+    qty = parseValidQty(explicitMatch[1]);
+    if (qty > 0) {
+      masked = masked.replace(explicitMatch[0], ' ').replace(/\s+/g, ' ').trim();
+      return { qty, productText: unmask(masked) };
+    }
+  }
+
+  // Priority 2: Trailing number with explicit unit or separator (e.g. "Doxicao 100 ta", "Totifen - 200", "Totifen = 50 pcs")
+  const unitOrSepMatch = masked.match(
+    /(?:[\-:=]\s*(\d{1,5})\s*(?:ta|pes|pcs|pc|p|box|bx|btl|bottle|strip|টা|পিস)?|\s+(\d{1,5})\s*(?:ta|pes|pcs|pc|box|bx|btl|bottle|strip|টা|পিস))\s*$/i
+  );
+  if (unitOrSepMatch) {
+    const rawNum = unitOrSepMatch[1] || unitOrSepMatch[2];
+    qty = parseValidQty(rawNum);
+    if (qty > 0) {
+      masked = masked.slice(0, unitOrSepMatch.index).trim();
+      return { qty, productText: unmask(masked) };
+    }
+  }
+
+  // Priority 3: Trailing bare number ("Totifen 200", "Lucan-R 200 50")
+  // Check if stripping the trailing number still leaves a valid product name!
+  const bareTrailingMatch = masked.match(/\s+(\d{1,5})\s*$/);
+  if (bareTrailingMatch) {
+    const candidateQty = parseValidQty(bareTrailingMatch[1]);
+    const beforeNum = unmask(masked.slice(0, bareTrailingMatch.index).trim());
+    const fullUnmasked = unmask(masked);
+    // If the full text is an exact product strength (like "Lucan-R 200" with NO second number),
+    // do NOT treat the strength "200" as stock quantity!
+    const exactFullMatch = matchCRPProduct(fullUnmasked);
+    const exactProd = exactFullMatch && exactFullMatch.product ? exactFullMatch.product : null;
+    const familyVariantsCount = exactProd && exactProd.family
+      ? activeProducts.filter((p) => String(p.family || '').toUpperCase() === String(exactProd.family).toUpperCase()).length
+      : 1;
+    const exactFullContainsNum =
+      exactProd &&
+      familyVariantsCount >= 2 &&
+      new RegExp(`\\b${bareTrailingMatch[1]}(?:\\s*(?:mg|ml|mcg|gm|g))?\\b`, 'i').test(String(exactProd.name || ''));
+    const hasEarlierNumber = /\d/.test(beforeNum);
+
+    if (candidateQty > 0 && beforeNum.length >= 3 && (!exactFullContainsNum || hasEarlierNumber)) {
+      return { qty: candidateQty, productText: beforeNum };
+    }
+  }
+
+  return { qty: 0, productText: unmask(masked) };
 }
 
 function parseAndApplyWhatsAppStockCommand(rawText, senderPhone, msg) {
@@ -2400,35 +2502,41 @@ function parseAndApplyWhatsAppStockCommand(rawText, senderPhone, msg) {
   const text = String(rawText || '').trim();
   if (!text) return { handled: false };
 
-  // Must contain at least one stock-control keyword to avoid interfering with regular orders
+  // Avoid catching normal customer orders that contain DA ID / PSO / Cus / Pharmacy
+  if (/\b(?:pso|cus|cust|pharmacy|pharma)\b/i.test(text) && !/\b(?:stock\s*out|new\s*stock|in\s+q(?:ty|ny|nt|nty)|unlimited)\b/i.test(text)) {
+    return { handled: false };
+  }
+
+  // Broad, clear stock-control trigger keywords
   const stockKeywordRegex =
-    /(?:\bstock\s*out\b|\bstockout\b|\bout\s+of\s+stock\b|\bnew\s*stock\b|\badd\s*stock\b|\bstock\s*in\b|\bin\s*stock\b|\bin\s+q[a-z]{1,4}\b|\brestock\b|\bset\s*stock\b|\bstock\s*q[a-z]{1,4}\b|\bunlimited\b|\bunlited\b|\bunlimit\b|স্টক\s*আউট|স্টক\s*নেই|নতুন\s*স্টক|স্টক\s*ইন|আনলিমিটেড)/i;
+    /(?:\bstock\s*out\b|\bstockout\b|\bout\s+of\s+stock\b|\bst\s*out\b|\bs\/o\b|\bnew\s*stock\b|\badd\s*stock\b|\bstock\s*in\b|\bin\s*stock\b|\bin\s+(?:qty|qny|qnt|qnty|quantity|\d+)\b|\b(?:qty|qny|qnt|qnty)\s*[:=\-]?\s*\d+|\bstock\s*[:=\-]?\s*\d+|\brestock\b|\bset\s*stock\b|\bunlimited\b|\bunlited\b|\bunlimit\b|\bout\s*$|স্টক\s*আউট|স্টক\s*নেই|নতুন\s*স্টক|স্টক\s*ইন|আনলিমিটেড)/i;
   if (!stockKeywordRegex.test(text)) {
     return { handled: false };
   }
 
-  // Split by newlines (and semicolons if single-line multi-command)
+  // Split by newlines, semicolons, OR commas (when a single line has multiple products)
   const rawLines = text
-    .split(/\r?\n|;/)
+    .split(/\r?\n|;|,/)
     .map((l) => l.replace(/^\s*(?:\d+[\.\)]\s*|[\-\*•]+\s*)/, '').trim())
     .filter(Boolean);
 
   let defaultAction = null; // 'ADD_STOCK' | 'STOCK_OUT' | 'UNLIMITED' | 'SET_STOCK'
   const updatedItems = [];
   const unmatchedLines = [];
-  const actorLabel = `WhatsApp +${normalizeBdPhone(senderPhone) || 'Controller'}`;
+  const actorPhone = normalizeBdPhone(senderPhone) || getStockControllerPhones()[0] || '8801732273944';
+  const actorLabel = `WhatsApp +${actorPhone}`;
 
   for (const line of rawLines) {
-    // Check if the entire line is just a section header
-    if (/^(?:new\s*stock|add\s*stock|stock\s*in|in\s*stock|restock|নতুন\s*স্টক|স্টক\s*ইন)\s*[:\-]*$/i.test(line)) {
+    // Pure header lines
+    if (/^(?:new\s*stock|add\s*stock|stock\s*in|in\s*stock|restock|stock\s*add|নতুন\s*স্টক|স্টক\s*ইন)\s*[:\-]*$/i.test(line)) {
       defaultAction = 'ADD_STOCK';
       continue;
     }
-    if (/^(?:set\s*stock|stock\s*qty|stock\s*qny|stock\s*update)\s*[:\-]*$/i.test(line)) {
+    if (/^(?:set\s*stock|stock\s*set|stock\s*qty|stock\s*qny|stock\s*update|stock)\s*[:\-]*$/i.test(line)) {
       defaultAction = 'SET_STOCK';
       continue;
     }
-    if (/^(?:stock\s*out|stockout|out\s*of\s*stock|স্টক\s*আউট|স্টক\s*নেই)\s*[:\-]*$/i.test(line)) {
+    if (/^(?:stock\s*out|stockout|out\s*of\s*stock|st\s*out|s\/o|স্টক\s*আউট|স্টক\s*নেই)\s*[:\-]*$/i.test(line)) {
       defaultAction = 'STOCK_OUT';
       continue;
     }
@@ -2438,43 +2546,36 @@ function parseAndApplyWhatsAppStockCommand(rawText, senderPhone, msg) {
     }
 
     let action = defaultAction;
-    if (/(?:\bstock\s*out\b|\bstockout\b|\bout\s+of\s+stock\b|স্টক\s*আউট|স্টক\s*নেই)/i.test(line)) {
+    if (/(?:\bstock\s*out\b|\bstockout\b|\bout\s+of\s+stock\b|\bst\s*out\b|\bs\/o\b|\bout\s*$|স্টক\s*আউট|স্টক\s*নেই)/i.test(line)) {
       action = 'STOCK_OUT';
     } else if (/(?:\bunlimited\b|\bunlited\b|\bunlimit\b|আনলিমিটেড)/i.test(line)) {
       action = 'UNLIMITED';
-    } else if (/(?:\bset\s*stock\b)/i.test(line)) {
+    } else if (/(?:\bset\s*stock\b|\bstock\s*set\b)/i.test(line)) {
       action = 'SET_STOCK';
-    } else if (/(?:\bnew\s*stock\b|\badd\s*stock\b|\bstock\s*in\b|\bin\s*stock\b|\bin\s+q[a-z]{1,4}\b|\brestock\b|\bstock\s*q[a-z]{1,4}\b|নতুন\s*স্টক|স্টক\s*ইন)/i.test(line)) {
+    } else if (/(?:\bnew\s*stock\b|\badd\s*stock\b|\bstock\s*in\b|\bin\s*stock\b|\bin\s+(?:qty|qny|qnt|qnty|quantity|\d+)\b|\b(?:qty|qny|qnt|qnty)\s*[:=\-]?\s*\d+|\bstock\s*[:=\-]?\s*\d+|\brestock\b|নতুন\s*স্টক|স্টক\s*ইন)/i.test(line)) {
       action = 'ADD_STOCK';
     }
 
     if (!action) continue;
+    defaultAction = action;
 
-    // Strip stock action phrases to isolate product name + optional quantity
+    // Strip action header phrases while preserving "in qty 200" / "stock 200" for extractSafeStockQuantity
     let stripped = line
-      .replace(/(?:\bnew\s*stock\b|\badd\s*stock\b|\bstock\s*in\b|\bin\s*stock\b|\brestock\b|\bset\s*stock\b|\bstock\s*out\b|\bstockout\b|\bout\s+of\s+stock\b|\bunlimited\b|\bunlited\b|\bunlimit\b|স্টক\s*আউট|স্টক\s*নেই|নতুন\s*স্টক|স্টক\s*ইন|আনলিমিটেড)/gi, ' ')
+      .replace(/(?:\bnew\s*stock\b|\badd\s*stock\b|\bstock\s*in\b|\bin\s*stock\b|\brestock\b|\bset\s*stock\b|\bstock\s*set\b|\bstock\s*out\b|\bstockout\b|\bout\s+of\s+stock\b|\bst\s*out\b|\bs\/o\b|\bunlimited\b|\bunlited\b|\bunlimit\b|স্টক\s*আউট|স্টক\s*নেই|নতুন\s*স্টক|স্টক\s*ইন|আনলিমিটেড)/gi, ' ')
+      .replace(/\bout\s*$/i, ' ')
       .replace(/\s+/g, ' ')
       .trim();
 
     let qty = 0;
+    let productText = stripped;
+
     if (action === 'ADD_STOCK' || action === 'SET_STOCK') {
-      // Match explicit "in qny 200" / "in qty 200" / "qty 200" or trailing "100 ta" / "200"
-      const explicitQtyMatch = stripped.match(/(?:\bin\s+q[a-z]{1,4}|\bq[a-z]{1,4}|\bquantity)\s*[:=\-]?\s*(\d+)\s*(?:ta|pes|pcs|pc|p|box|bx|btl|bottle|strip|টা|পিস)?/i);
-      if (explicitQtyMatch) {
-        qty = parseInt(explicitQtyMatch[1], 10) || 0;
-        stripped = stripped.replace(explicitQtyMatch[0], ' ').replace(/\s+/g, ' ').trim();
-      } else {
-        const trailingQtyMatch = stripped.match(/(?:[\-:=]\s*|\s+)(\d+)\s*(?:ta|pes|pcs|pc|p|box|bx|btl|bottle|strip|টা|পিস)?\s*$/i);
-        if (trailingQtyMatch) {
-          qty = parseInt(trailingQtyMatch[1], 10) || 0;
-          stripped = stripped.slice(0, trailingQtyMatch.index).trim();
-        }
-      }
-      // Clean leftover "in" at end
-      stripped = stripped.replace(/\b(?:in|add|new|stock)\s*$/i, '').trim();
+      const extracted = extractSafeStockQuantity(stripped);
+      qty = extracted.qty;
+      productText = extracted.productText.replace(/\b(?:in|add|new|stock|qty|qny|qnt|qnty)\s*$/i, '').trim();
     }
 
-    const prod = fuzzyFindProductForStockCommand(stripped);
+    const prod = fuzzyFindProductForStockCommand(productText);
     if (!prod) {
       unmatchedLines.push(line);
       continue;
@@ -2541,8 +2642,13 @@ function parseAndApplyWhatsAppStockCommand(rawText, senderPhone, msg) {
 }
 
 // ============================================================================
-// NEON POSTGRESQL PERSISTENCE ENGINE (v7.0)
+// NEON POSTGRESQL FULL DATABASE ENGINE (v7.1)
+// Saves: crp_das, crp_products, crp_product_groups, crp_product_stock,
+//        crp_message_logs, and crp_bot_storage (master_db, bot_config, whatsapp_auth)
 // ============================================================================
+let neonLoadedWaAuth = false;
+let neonFullSyncInFlight = false;
+
 async function initNeonDatabase() {
   if (!DATABASE_URL) {
     neonDbReady = false;
@@ -2577,11 +2683,56 @@ async function initNeonDatabase() {
         value JSONB NOT NULL,
         updated_at TIMESTAMPTZ DEFAULT NOW()
       );
+      CREATE TABLE IF NOT EXISTS crp_das (
+        da_id TEXT PRIMARY KEY,
+        alt_id TEXT DEFAULT '',
+        name TEXT NOT NULL,
+        phones JSONB DEFAULT '[]'::jsonb,
+        aliases JSONB DEFAULT '[]'::jsonb,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS crp_products (
+        code TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        unit TEXT DEFAULT '',
+        price NUMERIC(12, 2) DEFAULT 0,
+        family TEXT DEFAULT '',
+        aliases JSONB DEFAULT '[]'::jsonb,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS crp_product_groups (
+        group_name TEXT PRIMARY KEY,
+        keywords JSONB DEFAULT '[]'::jsonb,
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS crp_product_stock (
+        product_code TEXT PRIMARY KEY,
+        product_name TEXT DEFAULT '',
+        mode TEXT NOT NULL DEFAULT 'UNLIMITED',
+        qty INTEGER NOT NULL DEFAULT 0,
+        auto_stocked_out BOOLEAN DEFAULT FALSE,
+        updated_by TEXT DEFAULT '',
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
+      CREATE TABLE IF NOT EXISTS crp_message_logs (
+        whatsapp_msg_id TEXT PRIMARY KEY,
+        date_str TEXT DEFAULT '',
+        time_str TEXT DEFAULT '',
+        sender_phone TEXT DEFAULT '',
+        sender_push_name TEXT DEFAULT '',
+        da_id TEXT DEFAULT '',
+        da_name TEXT DEFAULT '',
+        full_message TEXT DEFAULT '',
+        is_saved BOOLEAN DEFAULT FALSE,
+        sheet_row_text TEXT DEFAULT '',
+        note TEXT DEFAULT '',
+        updated_at TIMESTAMPTZ DEFAULT NOW()
+      );
     `);
 
     neonDbReady = true;
     neonDbError = '';
-    addLog('🐘 Neon PostgreSQL কানেক্ট হয়েছে ও crp_bot_storage টেবিল প্রস্তুত!');
+    addLog('🐘 Neon PostgreSQL কানেক্ট হয়েছে ও সব টেবিল (crp_das, crp_products, crp_product_groups, crp_product_stock, crp_message_logs, crp_bot_storage) প্রস্তুত!');
     return true;
   } catch (err) {
     neonDbReady = false;
@@ -2608,14 +2759,174 @@ async function saveKeyToNeon(key, payloadObj) {
   }
 }
 
-function scheduleNeonSave(key, getterFn, delayMs = 700) {
+async function syncAllStructuredTablesToNeon() {
+  if (!neonPool || !neonDbReady || neonFullSyncInFlight) return false;
+  neonFullSyncInFlight = true;
+  let client = null;
+  try {
+    client = await neonPool.connect();
+    await client.query('BEGIN');
+
+    // 1. Atomic master_db snapshot
+    await client.query(
+      `INSERT INTO crp_bot_storage (key, value, updated_at)
+       VALUES ('master_db', $1::jsonb, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()`,
+      [JSON.stringify(masterDb)]
+    );
+
+    // 2. Sync crp_das
+    await client.query('DELETE FROM crp_das');
+    for (const d of masterDb.das || []) {
+      if (!d || !d.daId) continue;
+      await client.query(
+        `INSERT INTO crp_das (da_id, alt_id, name, phones, aliases, updated_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, NOW())
+         ON CONFLICT (da_id) DO UPDATE SET
+           alt_id = EXCLUDED.alt_id, name = EXCLUDED.name,
+           phones = EXCLUDED.phones, aliases = EXCLUDED.aliases, updated_at = NOW()`,
+        [
+          String(d.daId),
+          String(d.altId || ''),
+          String(d.name || ''),
+          JSON.stringify(d.phones || []),
+          JSON.stringify(d.aliases || [])
+        ]
+      );
+    }
+
+    // 3. Sync crp_products
+    await client.query('DELETE FROM crp_products');
+    for (const p of masterDb.products || []) {
+      if (!p || !p.code) continue;
+      await client.query(
+        `INSERT INTO crp_products (code, name, unit, price, family, aliases, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, NOW())
+         ON CONFLICT (code) DO UPDATE SET
+           name = EXCLUDED.name, unit = EXCLUDED.unit, price = EXCLUDED.price,
+           family = EXCLUDED.family, aliases = EXCLUDED.aliases, updated_at = NOW()`,
+        [
+          String(p.code),
+          String(p.name || ''),
+          String(p.unit || ''),
+          Number(p.price) || 0,
+          String(p.family || ''),
+          JSON.stringify(p.aliases || [])
+        ]
+      );
+    }
+
+    // 4. Sync crp_product_groups
+    await client.query('DELETE FROM crp_product_groups');
+    for (const g of masterDb.productGroups || []) {
+      if (!g || !g.groupName) continue;
+      await client.query(
+        `INSERT INTO crp_product_groups (group_name, keywords, updated_at)
+         VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (group_name) DO UPDATE SET keywords = EXCLUDED.keywords, updated_at = NOW()`,
+        [String(g.groupName), JSON.stringify(g.keywords || [])]
+      );
+    }
+
+    // 5. Sync crp_product_stock (every product with its current stock state)
+    await client.query('DELETE FROM crp_product_stock');
+    for (const p of masterDb.products || []) {
+      if (!p || !p.code) continue;
+      const st = getProductStockState(p.code);
+      await client.query(
+        `INSERT INTO crp_product_stock (product_code, product_name, mode, qty, auto_stocked_out, updated_by, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW())
+         ON CONFLICT (product_code) DO UPDATE SET
+           product_name = EXCLUDED.product_name, mode = EXCLUDED.mode, qty = EXCLUDED.qty,
+           auto_stocked_out = EXCLUDED.auto_stocked_out, updated_by = EXCLUDED.updated_by, updated_at = NOW()`,
+        [
+          String(p.code),
+          String(p.name || ''),
+          String(st.mode || 'UNLIMITED'),
+          Math.max(0, Math.floor(Number(st.qty) || 0)),
+          Boolean(st.autoStockedOut),
+          String(st.updatedBy || '')
+        ]
+      );
+    }
+
+    // 6. Sync crp_message_logs (latest 150 logs)
+    for (const m of (masterDb.messageLogs || []).slice(0, 150)) {
+      if (!m || !m.whatsappMsgId) continue;
+      await client.query(
+        `INSERT INTO crp_message_logs (
+           whatsapp_msg_id, date_str, time_str, sender_phone, sender_push_name,
+           da_id, da_name, full_message, is_saved, sheet_row_text, note, updated_at
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+         ON CONFLICT (whatsapp_msg_id) DO UPDATE SET
+           is_saved = EXCLUDED.is_saved, sheet_row_text = EXCLUDED.sheet_row_text,
+           note = EXCLUDED.note, da_id = EXCLUDED.da_id, da_name = EXCLUDED.da_name, updated_at = NOW()`,
+        [
+          String(m.whatsappMsgId),
+          String(m.date || ''),
+          String(m.time || ''),
+          String(m.senderPhone || ''),
+          String(m.senderPushName || ''),
+          String(m.daId || ''),
+          String(m.daName || ''),
+          String(m.fullMessage || '').slice(0, 4000),
+          Boolean(m.isSaved),
+          String(m.sheetRowText || ''),
+          String(m.note || '')
+        ]
+      );
+    }
+
+    await client.query('COMMIT');
+    return true;
+  } catch (err) {
+    if (client) {
+      try { await client.query('ROLLBACK'); } catch (e) {}
+    }
+    neonDbError = err?.message || String(err);
+    addLog(`⚠️ Neon DB structured sync warning: ${neonDbError}`);
+    // Fallback: at least save JSON snapshot
+    await saveKeyToNeon('master_db', masterDb);
+    return false;
+  } finally {
+    if (client) client.release();
+    neonFullSyncInFlight = false;
+  }
+}
+
+async function saveWhatsAppAuthToNeon() {
+  if (!neonPool || !neonDbReady) return false;
+  try {
+    const credsPath = path.join(AUTH_DIR, 'creds.json');
+    if (!fs.existsSync(credsPath)) return false;
+    const authFiles = {};
+    for (const fname of fs.readdirSync(AUTH_DIR)) {
+      if (!fname.endsWith('.json')) continue;
+      try {
+        authFiles[fname] = fs.readFileSync(path.join(AUTH_DIR, fname), 'utf8');
+      } catch (e) {}
+    }
+    if (!authFiles['creds.json']) return false;
+    return await saveKeyToNeon('whatsapp_auth', { authFiles, savedAt: new Date().toISOString() });
+  } catch (err) {
+    return false;
+  }
+}
+
+function scheduleNeonSave(key, getterFn, delayMs = 900) {
   if (!neonPool || !neonDbReady) return;
   if (neonSaveTimers[key]) clearTimeout(neonSaveTimers[key]);
   neonSaveTimers[key] = setTimeout(() => {
     delete neonSaveTimers[key];
     try {
-      const payload = typeof getterFn === 'function' ? getterFn() : getterFn;
-      saveKeyToNeon(key, payload).catch(() => {});
+      if (key === 'master_db') {
+        syncAllStructuredTablesToNeon().catch(() => {});
+      } else if (key === 'whatsapp_auth') {
+        saveWhatsAppAuthToNeon().catch(() => {});
+      } else {
+        const payload = typeof getterFn === 'function' ? getterFn() : getterFn;
+        saveKeyToNeon(key, payload).catch(() => {});
+      }
     } catch (e) {}
   }, delayMs);
 }
@@ -2624,7 +2935,7 @@ async function loadStateFromNeon() {
   if (!neonPool || !neonDbReady) return false;
   try {
     const res = await neonPool.query(
-      `SELECT key, value FROM crp_bot_storage WHERE key IN ('master_db', 'bot_config')`
+      `SELECT key, value FROM crp_bot_storage WHERE key IN ('master_db', 'bot_config', 'whatsapp_auth')`
     );
     const rows = res.rows || [];
     for (const row of rows) {
@@ -2647,14 +2958,26 @@ async function loadStateFromNeon() {
           fs.writeFileSync(LOCAL_CONFIG_PATH, JSON.stringify(botConfig, null, 2), 'utf8');
         } catch (e) {}
         neonLoadedBotConfig = true;
+      } else if (row.key === 'whatsapp_auth' && row.value && row.value.authFiles) {
+        const credsPath = path.join(AUTH_DIR, 'creds.json');
+        if (!fs.existsSync(credsPath) && row.value.authFiles['creds.json']) {
+          fs.mkdirSync(AUTH_DIR, { recursive: true });
+          for (const [fname, content] of Object.entries(row.value.authFiles)) {
+            fs.writeFileSync(path.join(AUTH_DIR, fname), String(content), 'utf8');
+          }
+          neonLoadedWaAuth = true;
+          addLog('🔐 Neon DB থেকে WhatsApp লগইন সেশন রিস্টোর হয়েছে!');
+        }
       }
     }
 
     if (neonLoadedMasterDb) {
-      addLog(`🐘 Neon DB থেকে Master DB লোড হয়েছে (DAs: ${masterDb.das.length}, Products: ${masterDb.products.length}, Stock Rules: ${Object.keys(masterDb.stockControl || {}).length})।`);
+      addLog(`🐘 Neon DB থেকে সম্পূর্ণ ডাটাবেস লোড হয়েছে (DAs: ${masterDb.das.length}, Products: ${masterDb.products.length}, Stock Rules: ${Object.keys(masterDb.stockControl || {}).length})।`);
+      // Ensure structured tables are populated even if upgrading from v7.0
+      await syncAllStructuredTablesToNeon();
     } else {
-      await saveKeyToNeon('master_db', masterDb);
-      addLog('🐘 Neon DB-তে প্রথমবার Master DB সিড (Save) করা হয়েছে।');
+      await syncAllStructuredTablesToNeon();
+      addLog(`🐘 Neon DB-তে সম্পূর্ণ ডাটাবেস প্রথমবার সেভ হয়েছে (${masterDb.das.length} DAs, ${masterDb.products.length} Products)।`);
     }
     if (!neonLoadedBotConfig) {
       await saveKeyToNeon('bot_config', botConfig);
@@ -4947,7 +5270,7 @@ async function restoreAuthAndConfigFromSheet() {
       }
     }
 
-    if (botConfigChunks.length > 0) {
+    if (!neonLoadedBotConfig && botConfigChunks.length > 0) {
       try {
         const parsedConfig = JSON.parse(botConfigChunks.join(''));
         botConfig = {
@@ -4966,7 +5289,7 @@ async function restoreAuthAndConfigFromSheet() {
       } catch (e) {}
     }
 
-    if (masterDbChunks.length > 0) {
+    if (!neonLoadedMasterDb && masterDbChunks.length > 0) {
       try {
         const unzippedDb = zlib.gunzipSync(Buffer.from(masterDbChunks.join(''), 'base64')).toString('utf8');
         const parsedDb = JSON.parse(unzippedDb);
@@ -6306,37 +6629,71 @@ async function autoBindAuthorizedImagePhones() {
   } catch (e) {}
 }
 
+let isStartingWhatsApp = false;
+let waReconnectTimer = null;
+let waReconnectAttempts = 0;
+
+function scheduleWhatsAppReconnect(delayMs, reasonLabel = '') {
+  if (waReconnectTimer) {
+    clearTimeout(waReconnectTimer);
+    waReconnectTimer = null;
+  }
+  isReconnectingWhatsApp = true;
+  waStatus = 'CONNECTING';
+  addLog(`🔄 WhatsApp reconnecting in ${Math.round(delayMs / 1000)}s${reasonLabel ? ' (' + reasonLabel + ')' : ''}...`);
+  waReconnectTimer = setTimeout(() => {
+    waReconnectTimer = null;
+    isReconnectingWhatsApp = false;
+    startWhatsApp();
+  }, delayMs);
+}
+
 async function startWhatsApp() {
+  if (isStartingWhatsApp) {
+    return;
+  }
+  isStartingWhatsApp = true;
+
+  if (waReconnectTimer) {
+    clearTimeout(waReconnectTimer);
+    waReconnectTimer = null;
+  }
+
   try {
     fs.mkdirSync(AUTH_DIR, { recursive: true });
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
-    let version = [2, 3000, 1015901307];
+    let version = [2, 3000, 1017531287];
     try {
       const vRes = await fetchLatestBaileysVersion();
       if (vRes && vRes.version) version = vRes.version;
     } catch (e) {}
 
+    // Cleanly tear down any previous socket so its close event never triggers a duplicate reconnect
     if (sock) {
+      const oldSock = sock;
+      sock = null;
       try {
-        sock.ev.removeAllListeners();
-        if (sock.ws && typeof sock.ws.close === 'function') {
-          sock.ws.close();
+        oldSock.ev.removeAllListeners();
+        if (typeof oldSock.end === 'function') {
+          oldSock.end(undefined);
+        } else if (oldSock.ws && typeof oldSock.ws.close === 'function') {
+          oldSock.ws.close();
         }
       } catch (e) {}
     }
 
     waStatus = 'CONNECTING';
-    sock = makeWASocket({
+    const currentSock = makeWASocket({
       version,
       auth: state,
       printQRInTerminal: true,
       logger: pino({ level: 'silent' }),
-      browser: Browsers.ubuntu('Renata CRP Order Tracker'),
-      keepAliveIntervalMs: 20000,
+      browser: ['Chrome (Linux)', 'Chrome', '126.0.0'],
+      keepAliveIntervalMs: 30000,
       connectTimeoutMs: 60000,
       defaultQueryTimeoutMs: 60000,
-      retryRequestDelayMs: 1500,
+      retryRequestDelayMs: 2000,
       syncFullHistory: false,
       markOnlineOnConnect: false,
       generateHighQualityLinkPreview: false,
@@ -6347,13 +6704,17 @@ async function startWhatsApp() {
         return { conversation: 'CRP Order Bot Message' };
       }
     });
+    sock = currentSock;
 
-    sock.ev.on('creds.update', async () => {
+    currentSock.ev.on('creds.update', async () => {
+      if (sock !== currentSock) return;
       await saveCreds();
-      scheduleCloudStateBackup(6000);
+      scheduleNeonSave('whatsapp_auth', null, 2500);
+      scheduleCloudStateBackup(8000);
     });
 
-    sock.ev.on('contacts.upsert', (contacts) => {
+    currentSock.ev.on('contacts.upsert', (contacts) => {
+      if (sock !== currentSock) return;
       for (const c of contacts || []) {
         if (c.lid && c.id && c.id.endsWith('@s.whatsapp.net')) {
           const lid = c.lid.split('@')[0].split(':')[0];
@@ -6363,7 +6724,9 @@ async function startWhatsApp() {
       }
     });
 
-    sock.ev.on('connection.update', async (update) => {
+    currentSock.ev.on('connection.update', async (update) => {
+      // Ignore stale events from replaced sockets!
+      if (sock !== currentSock) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -6374,12 +6737,17 @@ async function startWhatsApp() {
 
       if (connection === 'open') {
         isReconnectingWhatsApp = false;
+        waReconnectAttempts = 0;
+        if (waReconnectTimer) {
+          clearTimeout(waReconnectTimer);
+          waReconnectTimer = null;
+        }
         waStatus = 'CONNECTED';
         currentQrDataUrl = null;
         connectedUser = {
-          id: sock.user?.id || '',
-          name: sock.user?.name || 'WhatsApp User',
-          lid: sock.user?.lid || ''
+          id: currentSock.user?.id || '',
+          name: currentSock.user?.name || 'WhatsApp User',
+          lid: currentSock.user?.lid || ''
         };
         if (connectedUser.lid && connectedUser.id) {
           const botLid = connectedUser.lid.split('@')[0].split(':')[0];
@@ -6388,48 +6756,51 @@ async function startWhatsApp() {
         }
 
         syncTargetGroupFromMasterDbToBotConfig();
-        await syncExistingSheetMessageIds();
-
         addLog(
-          `🟢 WhatsApp Connected as ${connectedUser.name} (${connectedUser.id}) | Target Group: "${botConfig.targetGroupName}" | Last 5 Msg IDs in JSON: [${(masterDb.lastProcessedMsgIds || []).join(', ') || 'None'}]`
+          `🟢 WhatsApp Connected as ${connectedUser.name} (${connectedUser.id}) | Target Group: "${botConfig.targetGroupName}"`
         );
 
-        if (typeof sock.uploadPreKeysToServerIfRequired === 'function') {
-          try {
-            await sock.uploadPreKeysToServerIfRequired();
-          } catch (e) {}
-        }
-
-        await autoBindAuthorizedImagePhones();
-        await refreshJoinedGroups();
-        syncTargetGroupFromMasterDbToBotConfig();
-        scheduleCloudStateBackup(3000);
+        // Run post-open sync tasks asynchronously so they never block the socket heartbeat
+        setTimeout(async () => {
+          if (sock !== currentSock) return;
+          try { await syncExistingSheetMessageIds(); } catch (e) {}
+          try { await autoBindAuthorizedImagePhones(); } catch (e) {}
+          try { await refreshJoinedGroups(); } catch (e) {}
+          syncTargetGroupFromMasterDbToBotConfig();
+          scheduleNeonSave('whatsapp_auth', null, 3000);
+          scheduleCloudStateBackup(5000);
+        }, 1500);
       }
 
       if (connection === 'close') {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-        addLog(`🔴 WhatsApp connection closed (code: ${statusCode}). Reconnecting: ${shouldReconnect}`);
+        const errMsg = lastDisconnect?.error?.message || '';
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut || statusCode === 401;
+        const isBadSession = statusCode === DisconnectReason.badSession || statusCode === 500;
+        const isConflict = statusCode === DisconnectReason.connectionReplaced || statusCode === 440;
 
+        addLog(`🔴 WhatsApp connection closed (code: ${statusCode || 'unknown'}${errMsg ? ', ' + errMsg : ''}).`);
         syncTargetGroupFromMasterDbToBotConfig();
 
-        if (statusCode === DisconnectReason.loggedOut) {
+        if (isLoggedOut || isBadSession) {
           isReconnectingWhatsApp = false;
+          waReconnectAttempts = 0;
           waStatus = 'DISCONNECTED';
           connectedUser = null;
           currentQrDataUrl = null;
           try {
             fs.rmSync(AUTH_DIR, { recursive: true, force: true });
           } catch (e) {}
-          setTimeout(() => startWhatsApp(), 3000);
-        } else if (shouldReconnect && !isReconnectingWhatsApp) {
-          isReconnectingWhatsApp = true;
-          waStatus = 'CONNECTING';
-          const reconnectDelay = (statusCode === 428 || statusCode === 503) ? 1500 : 3000;
-          setTimeout(() => {
-            isReconnectingWhatsApp = false;
-            startWhatsApp();
-          }, reconnectDelay);
+          scheduleWhatsAppReconnect(4000, isLoggedOut ? 'Logged Out — Fresh QR' : 'Bad Session — Fresh QR');
+        } else if (isConflict) {
+          // 440 Conflict: another container/session connected — wait 15s to avoid ping-pong disconnect loop
+          waReconnectAttempts = Math.min(waReconnectAttempts + 1, 6);
+          scheduleWhatsAppReconnect(15000, '440 Session Conflict Cooldown');
+        } else {
+          // Exponential backoff: 3s, 6s, 12s, 20s, 30s
+          waReconnectAttempts = Math.min(waReconnectAttempts + 1, 5);
+          const backoffMs = Math.min(30000, 3000 * Math.pow(2, waReconnectAttempts - 1));
+          scheduleWhatsAppReconnect(backoffMs, `Attempt #${waReconnectAttempts}`);
         }
       }
     });
@@ -7101,7 +7472,9 @@ async function startWhatsApp() {
     });
   } catch (err) {
     addLog(`❌ Failed to start WhatsApp socket: ${err.message}`);
-    setTimeout(() => startWhatsApp(), 5000);
+    scheduleWhatsAppReconnect(5000, 'Start Error Retry');
+  } finally {
+    isStartingWhatsApp = false;
   }
 }
 
@@ -7114,7 +7487,7 @@ app.use(express.json({ limit: '10mb' }));
 app.get('/health', (req, res) => {
   res.status(200).json({
     ok: true,
-    version: '7.0-stock-control-neon-db',
+    version: '7.1-stock-control-neon-stable-wa',
     waStatus,
     googleAuthReady,
     neonDbReady,
@@ -7407,9 +7780,15 @@ app.post('/api/neon/sync', async (req, res) => {
   if (!neonDbReady) {
     return res.status(400).json({ ok: false, error: neonDbError || 'Neon DB connected নয়।' });
   }
-  const ok1 = await saveKeyToNeon('master_db', masterDb);
+  const ok1 = await syncAllStructuredTablesToNeon();
   const ok2 = await saveKeyToNeon('bot_config', botConfig);
-  res.json({ ok: ok1 && ok2, message: ok1 && ok2 ? '✅ Neon PostgreSQL-এ সম্পূর্ণ ডাটাবেস সিঙ্ক হয়েছে!' : '⚠️ Neon sync error' });
+  await saveWhatsAppAuthToNeon();
+  res.json({
+    ok: ok1 && ok2,
+    message: ok1 && ok2
+      ? `✅ Neon PostgreSQL-এ সব টেবিল সিঙ্ক হয়েছে (${masterDb.das.length} DAs, ${masterDb.products.length} Products, Stock & Logs)!`
+      : '⚠️ Neon sync error: ' + neonDbError
+  });
 });
 
 app.post('/api/product-group/save', (req, res) => {
@@ -7906,7 +8285,7 @@ async function bootstrap() {
   loadLocalMasterDb();
   syncTargetGroupFromMasterDbToBotConfig();
   app.listen(PORT, '0.0.0.0', () => {
-    addLog(`🚀 Renata CRP Order Tracker v7.0 (Stock Control + Neon DB) running on port ${PORT}`);
+    addLog(`🚀 Renata CRP Order Tracker v7.1 (Stock Control + Full Neon DB + Stable WA) running on port ${PORT}`);
   });
 
   // 1. Connect to Neon PostgreSQL & load persistent state first
