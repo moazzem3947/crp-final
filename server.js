@@ -1,7 +1,7 @@
 /**
  * ============================================================================
  * RENATA PLC (NOAKHALI DEPOT) — WHATSAPP GROUP CRP ORDER TRACKER (v6.0 PRO)
- * DYNAMIC JSON MASTER DATABASE + SELF-LEARNING AI BOT + NEO-BRUTALISM UI
+ * DYNAMIC JSON MASTER DATABASE + SELF-LEARNING AI BOT + NEO-BRUTALISM UI BY MOajjem
  * ============================================================================
  * What's New in v6.0:
  * 1. Fixed "⚠️ Cloud state backup warning: Your input contains more than the
